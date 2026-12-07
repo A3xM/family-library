@@ -146,8 +146,16 @@ def api_health():
     env = {}
     for name in ("NOTION_TOKEN", "NOTION_DB_ID", "AUTHORS_DB_ID", "GENRES_DB_ID",
                  "PUBLISHERS_DB_ID", "SPRINT_DB_ID", "ANTHROPIC_API_KEY", "LIBRARY_API_KEY"):
-        val = os.environ.get(name, "").strip()
+        raw = os.environ.get(name, "")
+        val = raw.strip()
         info = {"set": bool(val)}
+        if val:
+            # форма значения без раскрытия: длина, пробелы по краям, где стоят дефисы
+            info["raw_length"] = len(raw)
+            info["edge_whitespace"] = raw != val
+            if name.endswith("_DB_ID"):
+                info["dash_positions"] = [i for i, ch in enumerate(val) if ch == "-"]
+                info["value_repr"] = repr(raw)   # ID базы - не секрет
         if name.endswith("_DB_ID") and val:
             info["fingerprint"] = _fingerprint(val.replace("-", ""))
         if name == "NOTION_TOKEN" and val:
@@ -161,6 +169,7 @@ def api_health():
         "max_exl_no":   int(max(exl)) if exl else None,
         "last_load":    _load_info,
         "notion_error": _crl.LAST_NOTION_ERROR,
+        "db_id_used":   _crl.NOTION_DB_ID,
     }
 
 

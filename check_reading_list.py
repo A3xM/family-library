@@ -57,11 +57,23 @@ _load_env_file_early()
 
 # ── Конфигурация (из env — для Railway/Render и локальной разработки через .env)
 
-NOTION_TOKEN  = os.environ.get("NOTION_TOKEN",  "")
-NOTION_DB_ID  = os.environ.get("NOTION_DB_ID",  "")
-AUTHORS_DB_ID = os.environ.get("AUTHORS_DB_ID", "")
-GENRES_DB_ID  = os.environ.get("GENRES_DB_ID",  "")
-PUBLISHERS_DB_ID = os.environ.get("PUBLISHERS_DB_ID", "46ae4151-06f5-4100-a770-f9d7770136ff")
+def _notion_id(value: str) -> str:
+    """
+    Приводит ID базы Notion к виду 8-4-4-4-12: убирает пробелы, переносы, кавычки
+    и лишние дефисы, которые попадают при копировании в настройки хостинга.
+    """
+    raw = "".join(ch for ch in (value or "") if ch in "0123456789abcdefABCDEF")
+    if len(raw) != 32:
+        return (value or "").strip()
+    raw = raw.lower()
+    return f"{raw[:8]}-{raw[8:12]}-{raw[12:16]}-{raw[16:20]}-{raw[20:]}"
+
+
+NOTION_TOKEN  = os.environ.get("NOTION_TOKEN",  "").strip().strip('"').strip("'")
+NOTION_DB_ID  = _notion_id(os.environ.get("NOTION_DB_ID",  ""))
+AUTHORS_DB_ID = _notion_id(os.environ.get("AUTHORS_DB_ID", ""))
+GENRES_DB_ID  = _notion_id(os.environ.get("GENRES_DB_ID",  ""))
+PUBLISHERS_DB_ID = _notion_id(os.environ.get("PUBLISHERS_DB_ID", "46ae4151-06f5-4100-a770-f9d7770136ff"))
 NOTION_HEADERS = {
     "Authorization":  f"Bearer {NOTION_TOKEN}",
     "Notion-Version": "2022-06-28",
@@ -876,7 +888,7 @@ SPRINT_STATUSES   = ["Беклог", "Прочту в июне", "Прочту �
 def get_or_create_sprint_db() -> str:
     """Возвращает ID базы спринтов, создаёт её при отсутствии."""
     # 1. Env var (Railway/production) — приоритет
-    env_id = os.environ.get("SPRINT_DB_ID", "").strip()
+    env_id = _notion_id(os.environ.get("SPRINT_DB_ID", ""))
     if env_id:
         return env_id
     # 2. Локальный файл (разработка)
