@@ -480,6 +480,7 @@ async function addNotFoundToBuyList() {
   if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Сохраняю…'; }
 
   let added = 0, errors = 0;
+  const exlNos = [];
   for (const book of books) {
     try {
       const r = await fetch('/api/add-book', {
@@ -678,6 +679,8 @@ async function _saveBooks(books) {
         body: JSON.stringify(book),
       });
       if (!r.ok) { const e = await r.json(); throw new Error(e.detail); }
+      const res = await r.json();
+      if (res.exl_no != null) exlNos.push(res.exl_no);
       added++;
     } catch(e) {
       errors++;
@@ -693,7 +696,8 @@ async function _saveBooks(books) {
     loadStats();
     loadBooks(1);
     loadBuyList();
-    toast(added === 1 ? 'Книга добавлена в Notion!' : `Добавлено ${added} книг в Notion!`);
+    const exlText = exlNos.length ? ` EXL №${exlNos.join(', №')}` : '';
+    toast(added === 1 ? `Книга добавлена в Notion!${exlText}` : `Добавлено ${added} книг в Notion!${exlText}`);
   }
   if (errors > 0) toast(`Ошибка: не удалось добавить ${errors} книг`);
 }

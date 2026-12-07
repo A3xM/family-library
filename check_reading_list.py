@@ -30,6 +30,8 @@ import base64
 import argparse
 import subprocess
 import tempfile
+import threading
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from difflib import SequenceMatcher
 
@@ -604,6 +606,10 @@ def create_book_in_notion(book: dict) -> dict:
         props["Для кого"] = {"select": {"name": book["for_whom"]}}
     if book.get("types"):
         props["Тип"] = {"multi_select": [{"name": t} for t in book["types"]]}
+    if book.get("exl_no") not in (None, ""):
+        props["EXL No"] = {"number": int(book["exl_no"])}
+    if book.get("date_added"):
+        props["Дата внесения в реестр"] = {"date": {"start": str(book["date_added"])}}
 
     r = requests.post(
         "https://api.notion.com/v1/pages",
@@ -614,6 +620,76 @@ def create_book_in_notion(book: dict) -> dict:
     if r.status_code not in (200, 201):
         raise RuntimeError(f"Notion API {r.status_code}: {r.text[:200]}")
     return r.json()
+
+
+MOSCOW_TZ = timezone(timedelta(hours=3))   # Москва без перехода на летнее время
+_add_book_lock = threading.Lock()
+
+
+def today_moscow() -> str:
+    """Сегодняшняя дата по Москве в формате YYYY-MM-DD."""
+    return datetime.now(MOSCOW_TZ).date().isoformat()
+
+
+def get_max_exl_no() -> int:
+    """Возвращает максимальный EXL No в базе книг (0, если номеров нет)."""
+    r = requests.post(
+        f"https://api.notion.com/v1/databases/{NOTION_DB_ID}/query",
+        headers=NOTION_HEADERS,
+        json={
+            "page_size": 1,
+            "filter": {"property": "EXL No", "number": {"is_not_empty": True}},
+            "sorts": [{"property": "EXL No", "direction": "descending"}],
+        },
+        timeout=15,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"Notion API {r.status_code}: {r.text[:200]}")
+    results = r.json().get("results", [])
+    if not results:
+        return 0
+    return int(results[0]["properties"].get("EXL No", {}).get("number") or 0)
+
+
+def add_books_with_exl(books: list[dict]) -> list[dict]:
+    """
+    Создаёт книги в Notion по порядку. Книге без exl_no присваивается
+    следующий номер (максимум в базе + 1, дальше подряд), без date_added -
+    сегодняшняя дата по Москве. Возвращает по каждой книге
+    {ok, title, page_id, url, exl_no, date_added} или {ok: False, title, error}.
+    """
+    results: list[dict] = []
+    with _add_book_lock:
+        next_exl: int | None = None
+        for src in books:
+            book = dict(src)
+            title = (book.get("title") or "").strip()
+            if not title:
+                results.append({"ok": False, "title": title, "error": "Поле title обязательно"})
+                continue
+            try:
+                if book.get("exl_no") in (None, ""):
+                    if next_exl is None:
+                        next_exl = get_max_exl_no() + 1
+                    book["exl_no"] = next_exl
+                if not book.get("date_added"):
+                    book["date_added"] = today_moscow()
+                page = create_book_in_notion(book)
+            except (RuntimeError, ValueError, requests.RequestException) as e:
+                results.append({"ok": False, "title": title, "error": str(e)})
+                continue
+            exl_no = int(book["exl_no"])
+            if next_exl is not None and exl_no >= next_exl:
+                next_exl = exl_no + 1
+            results.append({
+                "ok":         True,
+                "title":      title,
+                "page_id":    page.get("id"),
+                "url":        page.get("url"),
+                "exl_no":     exl_no,
+                "date_added": book["date_added"],
+            })
+    return results
 
 
 # ── Управление книгами: снять отметку «Купить» ───────────────────────────────

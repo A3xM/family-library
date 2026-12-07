@@ -9,11 +9,12 @@ import os
 import sys
 import json
 import tempfile
+import secrets
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import List
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body
+from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body, Depends, Request
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 import uvicorn
@@ -23,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from check_reading_list import (
     fetch_library, check_list, extract_books_from_photo,
     normalize, ensure_jpeg,
-    extract_book_info_from_photo, create_book_in_notion,
+    extract_book_info_from_photo, add_books_with_exl,
     extract_books_from_text,
     delete_buy_mark,
     get_sprint_items, bulk_add_sprint, update_sprint_item, delete_sprint_item,
@@ -79,6 +80,28 @@ async def lifespan(app: FastAPI):
 
 # ── FastAPI ───────────────────────────────────────────────────────────────────
 app = FastAPI(title="Семейная библиотека", lifespan=lifespan)
+
+
+# ── Ключ для пишущих запросов ─────────────────────────────────────────────────
+def require_api_key(request: Request) -> None:
+    """
+    Проверка X-API-Key для пишущих эндпоинтов.
+    - LIBRARY_API_KEY_REQUIRED=1: ключ обязателен для всех (сайт без ключа писать не сможет).
+    - Иначе ключ проверяется, только если запрос прислал заголовок X-API-Key
+      (внешние клиенты, скилл); запросы без заголовка (UI сайта) проходят как раньше.
+    """
+    expected = os.environ.get("LIBRARY_API_KEY", "")
+    required = os.environ.get("LIBRARY_API_KEY_REQUIRED", "") == "1"
+    given = request.headers.get("X-API-Key")
+    if given is None and not required:
+        return
+    if not expected:
+        raise HTTPException(status_code=503, detail="LIBRARY_API_KEY не настроен на сервере")
+    if not given or not secrets.compare_digest(given, expected):
+        raise HTTPException(status_code=401, detail="Неверный или отсутствующий X-API-Key")
+
+
+WRITE = [Depends(require_api_key)]
 
 
 # ── API ───────────────────────────────────────────────────────────────────────
@@ -239,7 +262,7 @@ async def api_check_text(body: dict = Body(...)):
     }
 
 
-@app.post("/api/extract-book-cover")
+@app.post("/api/extract-book-cover", dependencies=WRITE)
 async def api_extract_cover(files: List[UploadFile] = File(...)):
     """Распознаёт данные книги с фото обложки (для добавления в библиотеку)."""
     results: list = []
@@ -264,20 +287,34 @@ async def api_extract_cover(files: List[UploadFile] = File(...)):
     return results
 
 
-@app.post("/api/add-book")
+@app.post("/api/add-book", dependencies=WRITE)
 def api_add_book(book: dict = Body(...)):
-    """Создаёт книгу в Notion и обновляет локальную библиотеку."""
-    if not book.get("title", "").strip():
+    """
+    Создаёт книгу в Notion и обновляет локальную библиотеку.
+    Без exl_no присваивает следующий EXL No, без date_added ставит сегодня (Москва).
+    """
+    if not (book.get("title") or "").strip():
         raise HTTPException(status_code=400, detail="Поле title обязательно")
-    try:
-        create_book_in_notion(book)
-    except RuntimeError as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    res = add_books_with_exl([book])[0]
+    if not res["ok"]:
+        raise HTTPException(status_code=500, detail=res["error"])
     _load_library(force=True)
-    return {"ok": True, "total": len(_library)}
+    return {"ok": True, "total": len(_library), "page_id": res["page_id"],
+            "url": res["url"], "exl_no": res["exl_no"], "date_added": res["date_added"]}
 
 
-@app.post("/api/book/set-for-whom")
+@app.post("/api/add-books", dependencies=WRITE)
+def api_add_books(books: list = Body(...)):
+    """Создаёт несколько книг подряд с последовательными EXL No. Возвращает результат по каждой."""
+    if not books or not all(isinstance(b, dict) for b in books):
+        raise HTTPException(status_code=400, detail="Нужен непустой массив книг")
+    results = add_books_with_exl(books)
+    if any(r["ok"] for r in results):
+        _load_library(force=True)
+    return {"ok": all(r["ok"] for r in results), "total": len(_library), "results": results}
+
+
+@app.post("/api/book/set-for-whom", dependencies=WRITE)
 def api_set_for_whom(body: dict = Body(...)):
     """Устанавливает «Для кого» у одной или нескольких книг."""
     page_ids = body.get("page_ids") or ([body["page_id"]] if body.get("page_id") else [])
@@ -294,7 +331,7 @@ def api_set_for_whom(body: dict = Body(...)):
     return {"ok": True, "updated": len(page_ids) - errors, "errors": errors}
 
 
-@app.post("/api/book/unbuy")
+@app.post("/api/book/unbuy", dependencies=WRITE)
 def api_unbuy(body: dict = Body(...)):
     """Снимает отметку 'Купить' у книги."""
     page_id = (body.get("page_id") or "").strip()
@@ -316,7 +353,7 @@ def api_get_sprints(child: str = "", year: int = 2026):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-@app.post("/api/sprints/bulk")
+@app.post("/api/sprints/bulk", dependencies=WRITE)
 def api_bulk_sprint(body: dict = Body(...)):
     """Создаёт записи спринта из списка книг (все в Беклог)."""
     books  = body.get("books", [])
@@ -334,7 +371,7 @@ def api_bulk_sprint(body: dict = Body(...)):
     return {"added": added}
 
 
-@app.post("/api/sprints/add-book")
+@app.post("/api/sprints/add-book", dependencies=WRITE)
 def api_sprint_add_book(body: dict = Body(...)):
     """Добавляет одну книгу из библиотеки в беклог спринта."""
     title  = (body.get("title") or "").strip()
@@ -350,7 +387,7 @@ def api_sprint_add_book(body: dict = Body(...)):
     return {"added": added}
 
 
-@app.patch("/api/sprints/{item_id}")
+@app.patch("/api/sprints/{item_id}", dependencies=WRITE)
 def api_update_sprint(item_id: str, body: dict = Body(...)):
     try:
         update_sprint_item(
@@ -372,7 +409,7 @@ def api_update_sprint(item_id: str, body: dict = Body(...)):
     return {"ok": True}
 
 
-@app.delete("/api/sprints/{item_id}")
+@app.delete("/api/sprints/{item_id}", dependencies=WRITE)
 def api_delete_sprint(item_id: str):
     try:
         delete_sprint_item(item_id)
@@ -381,7 +418,7 @@ def api_delete_sprint(item_id: str):
     return {"ok": True}
 
 
-@app.post("/api/refresh")
+@app.post("/api/refresh", dependencies=WRITE)
 def api_refresh():
     _load_library(force=True)
     return {"total": len(_library), "source": _lib_source}
