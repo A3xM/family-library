@@ -480,7 +480,6 @@ async function addNotFoundToBuyList() {
   if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Сохраняю…'; }
 
   let added = 0, errors = 0;
-  const exlNos = [];
   for (const book of books) {
     try {
       const r = await fetch('/api/add-book', {
@@ -671,6 +670,7 @@ async function _saveBooks(books) {
   spinner.style.display = 'inline-block';
 
   let added = 0, errors = 0;
+  const exlNos = [];
   for (const book of books) {
     try {
       const r = await fetch('/api/add-book', {

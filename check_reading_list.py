@@ -655,7 +655,8 @@ def add_books_with_exl(books: list[dict]) -> list[dict]:
     """
     Создаёт книги в Notion по порядку. Книге без exl_no присваивается
     следующий номер (максимум в базе + 1, дальше подряд), без date_added -
-    сегодняшняя дата по Москве. Возвращает по каждой книге
+    сегодняшняя дата по Москве. Книги «Купить» (to_buy) ещё не на полке:
+    номер и дату им не ставим, только переданные явно. Возвращает по каждой книге
     {ok, title, page_id, url, exl_no, date_added} или {ok: False, title, error}.
     """
     results: list[dict] = []
@@ -667,19 +668,20 @@ def add_books_with_exl(books: list[dict]) -> list[dict]:
             if not title:
                 results.append({"ok": False, "title": title, "error": "Поле title обязательно"})
                 continue
+            on_shelf = not book.get("to_buy")
             try:
-                if book.get("exl_no") in (None, ""):
+                if on_shelf and book.get("exl_no") in (None, ""):
                     if next_exl is None:
                         next_exl = get_max_exl_no() + 1
                     book["exl_no"] = next_exl
-                if not book.get("date_added"):
+                if on_shelf and not book.get("date_added"):
                     book["date_added"] = today_moscow()
                 page = create_book_in_notion(book)
             except (RuntimeError, ValueError, requests.RequestException) as e:
                 results.append({"ok": False, "title": title, "error": str(e)})
                 continue
-            exl_no = int(book["exl_no"])
-            if next_exl is not None and exl_no >= next_exl:
+            exl_no = int(book["exl_no"]) if book.get("exl_no") not in (None, "") else None
+            if exl_no is not None and next_exl is not None and exl_no >= next_exl:
                 next_exl = exl_no + 1
             results.append({
                 "ok":         True,
@@ -687,7 +689,7 @@ def add_books_with_exl(books: list[dict]) -> list[dict]:
                 "page_id":    page.get("id"),
                 "url":        page.get("url"),
                 "exl_no":     exl_no,
-                "date_added": book["date_added"],
+                "date_added": book.get("date_added") or None,
             })
     return results
 
