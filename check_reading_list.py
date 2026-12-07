@@ -801,10 +801,14 @@ def create_book_in_notion(book: dict, maps: dict | None = None) -> dict:
         props["Год 1й публикации "] = {"rich_text": [{"text": {"content": str(book["first_published"])}}]}
     if book.get("isbn"):
         props["ISBN"] = {"rich_text": [{"text": {"content": str(book["isbn"])}}]}
-    if book.get("author"):
+    # Авторы: book["authors"] - список (сборники), book["author"] - один автор строкой
+    authors = [str(a).strip() for a in (book.get("authors") or []) if str(a).strip()]
+    if not authors and book.get("author"):
+        authors = [str(book["author"]).strip()]
+    if authors:
         # Текстовое поле (всегда) + relation к базе Авторы
-        props["Имя автора"] = {"rich_text": [{"text": {"content": str(book["author"])}}]}
-        rel = _relations("authors", AUTHORS_DB_ID, [str(book["author"])])
+        props["Имя автора"] = {"rich_text": [{"text": {"content": ", ".join(authors)[:2000]}}]}
+        rel = _relations("authors", AUTHORS_DB_ID, authors)
         if rel:
             props["Автор"] = {"relation": rel}
     genres = _as_list(book.get("genres")) or _as_list(book.get("genre"))
