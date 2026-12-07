@@ -10,6 +10,8 @@ import sys
 import json
 import tempfile
 import secrets
+import hashlib
+import time
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import List
@@ -33,14 +35,19 @@ from check_reading_list import (
     ensure_diary_properties,
 )
 
+import check_reading_list as _crl
+
 # ── Библиотека в памяти ───────────────────────────────────────────────────────
 _library: List[dict] = []
 _lib_source: str = ""
+_load_info: dict = {"at": None, "seconds": None, "error": ""}
 
 
 def _load_library(force: bool = False) -> None:
     global _library, _lib_source
     if not _library or force:
+        t0 = time.time()
+        _load_info["error"] = ""
         try:
             lib, src = fetch_library(force_cache=False)
             # Если авторов пришло мало (карта не достроилась при загрузке),
@@ -58,11 +65,15 @@ def _load_library(force: bool = False) -> None:
             _library, _lib_source = lib, src
         except Exception as e:
             print(f"  ⚠️  Notion недоступен: {e}")
+            _load_info["error"] = f"{type(e).__name__}: {str(e)[:200]}"
             try:
                 lib, src = fetch_library(force_cache=True)
                 _library, _lib_source = lib, src
             except Exception as e2:
                 print(f"  ❌ Кэш тоже недоступен: {e2}")
+        _load_info["error"] = _load_info["error"] or _crl.LAST_NOTION_ERROR
+        _load_info["at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime()) + " UTC"
+        _load_info["seconds"] = round(time.time() - t0, 1)
 
 
 @asynccontextmanager
@@ -121,6 +132,35 @@ def api_stats():
         "with_exl": len(with_exl),
         "source":   _lib_source,
         "latest":   latest,
+    }
+
+
+def _fingerprint(value: str) -> str:
+    """Короткий отпечаток значения: сверить с локальным .env, не раскрывая его."""
+    return hashlib.sha256(value.encode()).hexdigest()[:8] if value else ""
+
+
+@app.get("/api/health")
+def api_health():
+    """Диагностика без секретов: какие переменные заданы, откуда библиотека, последняя ошибка Notion."""
+    env = {}
+    for name in ("NOTION_TOKEN", "NOTION_DB_ID", "AUTHORS_DB_ID", "GENRES_DB_ID",
+                 "PUBLISHERS_DB_ID", "SPRINT_DB_ID", "ANTHROPIC_API_KEY", "LIBRARY_API_KEY"):
+        val = os.environ.get(name, "").strip()
+        info = {"set": bool(val)}
+        if name.endswith("_DB_ID") and val:
+            info["fingerprint"] = _fingerprint(val.replace("-", ""))
+        if name == "NOTION_TOKEN" and val:
+            info["length"] = len(val)
+        env[name] = info
+    exl = [b["exl_no"] for b in _library if b.get("exl_no") is not None]
+    return {
+        "env":          env,
+        "source":       _lib_source,
+        "books":        len(_library),
+        "max_exl_no":   int(max(exl)) if exl else None,
+        "last_load":    _load_info,
+        "notion_error": _crl.LAST_NOTION_ERROR,
     }
 
 
@@ -421,7 +461,8 @@ def api_delete_sprint(item_id: str):
 @app.post("/api/refresh", dependencies=WRITE)
 def api_refresh():
     _load_library(force=True)
-    return {"total": len(_library), "source": _lib_source}
+    return {"total": len(_library), "source": _lib_source,
+            "error": _load_info.get("error", "")}
 
 
 # ── Статика / SPA ─────────────────────────────────────────────────────────────

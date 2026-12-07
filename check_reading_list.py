@@ -508,8 +508,16 @@ def annotation_blocks(text: str) -> list[dict]:
     return blocks[:100]
 
 
+LAST_NOTION_ERROR: str = ""   # последняя причина, почему не удалось прочитать Notion (без секретов)
+
+
 def fetch_from_notion() -> list[dict] | None:
     """Пробует загрузить через Notion API. Возвращает None если нет доступа."""
+    global LAST_NOTION_ERROR
+    LAST_NOTION_ERROR = ""
+    if not NOTION_TOKEN or not NOTION_DB_ID:
+        LAST_NOTION_ERROR = "не задан NOTION_TOKEN или NOTION_DB_ID"
+        return None
     books = []
     cursor = None
     # Карты строим лениво — только после первого успешного ответа Notion.
@@ -529,12 +537,15 @@ def fetch_from_notion() -> list[dict] | None:
             )
         except requests.RequestException as e:
             print(f"   ⚠️  Сеть недоступна: {e}")
+            LAST_NOTION_ERROR = f"сеть: {type(e).__name__}"
             return None
 
         if r.status_code == 404:
+            LAST_NOTION_ERROR = f"Notion API 404: {r.text[:200]}"
             return None   # интеграция не подключена к БД
         if r.status_code != 200:
             print(f"   ⚠️  Notion API {r.status_code}: {r.text[:120]}")
+            LAST_NOTION_ERROR = f"Notion API {r.status_code}: {r.text[:200]}"
             return None
 
         # Загружаем карты один раз — сразу после первого успешного ответа
