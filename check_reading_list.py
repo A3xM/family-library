@@ -429,6 +429,49 @@ def _rel_key(name: str) -> str:
     return " ".join(s.split())
 
 
+def _publisher_key(name: str) -> str:
+    """«Издательство "АСТ"» и «АСТ» - одно издательство."""
+    k = _rel_key(name)
+    for prefix in ("издательство ", "изд-во ", "изд. "):
+        if k.startswith(prefix):
+            k = k[len(prefix):]
+    return k.strip()
+
+
+def _author_forms(name: str) -> set[tuple[str, str]]:
+    """
+    Варианты (фамилия, первая буква имени) для «Захар Прилепин», «Прилепин З.»,
+    «З. Прилепин», «Прилепин Захар», «Белов В.И.». Пусто для «Гомер».
+    """
+    tokens = _rel_key(name).replace(".", ". ").split()
+    words = [t for t in tokens if len(t.rstrip(".")) > 1]
+    initials = [t.rstrip(".") for t in tokens if len(t.rstrip(".")) == 1]
+    if initials and words:                 # «Прилепин З.» / «З. Прилепин»
+        return {(words[0], initials[0])}
+    if len(words) == 2:                    # порядок имени и фамилии неизвестен
+        return {(words[1], words[0][0]), (words[0], words[1][0])}
+    if len(words) > 2:                     # «Жан Мишель Генассия»: фамилия последняя
+        return {(words[-1], words[0][0])}
+    return set()
+
+
+def _author_matches(a: str, b: str) -> bool:
+    if _rel_key(a) == _rel_key(b):
+        return True
+    return bool(_author_forms(a) & _author_forms(b))
+
+
+def author_db_style(name: str) -> str:
+    """«Захар Прилепин» → «Прилепин З.» (так записано большинство авторов в базе)."""
+    words = name.strip().split()
+    if len(words) == 2 and all(len(w) > 2 and "." not in w for w in words):
+        return f"{words[1]} {words[0][0].upper()}."
+    if len(words) == 3 and all(len(w) > 2 and "." not in w for w in words):
+        # «Жан Мишель Генассия» оставляем как есть - неочевидно, где фамилия
+        return name.strip()
+    return name.strip()
+
+
 def build_name_map(db_id: str) -> dict[str, str]:
     """Возвращает {page_id: Name} для справочника (Авторы / Жанры / Издательства)."""
     result = {}
@@ -440,14 +483,33 @@ def build_name_map(db_id: str) -> dict[str, str]:
     return result
 
 
-def find_or_create_in_db(db_id: str, name: str, name_map: dict[str, str]) -> str | None:
-    """Ищет запись справочника по имени (без учёта регистра), при отсутствии создаёт."""
-    key = _rel_key(name)
-    if not key:
+def find_in_db(name: str, name_map: dict[str, str], kind: str = "") -> str | None:
+    """Ищет запись справочника по имени с правилами сравнения для авторов и издательств."""
+    if not _rel_key(name):
         return None
+    if kind == "authors":
+        for page_id, existing in name_map.items():
+            if _rel_key(existing) == _rel_key(name):
+                return page_id
+        hits = [pid for pid, existing in name_map.items() if _author_matches(name, existing)]
+        return hits[0] if len(hits) == 1 else None   # двое однофамильцев с той же буквой - не угадываем
+    key = _publisher_key(name) if kind == "publishers" else _rel_key(name)
     for page_id, existing in name_map.items():
-        if _rel_key(existing) == key:
+        ex = _publisher_key(existing) if kind == "publishers" else _rel_key(existing)
+        if ex == key:
             return page_id
+    return None
+
+
+def find_or_create_in_db(db_id: str, name: str, name_map: dict[str, str], kind: str = "") -> str | None:
+    """Ищет запись справочника по имени, при отсутствии создаёт."""
+    if not _rel_key(name):
+        return None
+    found = find_in_db(name, name_map, kind)
+    if found:
+        return found
+    if kind == "authors":
+        name = author_db_style(name)
     r = requests.post(
         "https://api.notion.com/v1/pages",
         headers=NOTION_HEADERS,
@@ -710,7 +772,7 @@ def create_book_in_notion(book: dict, maps: dict | None = None) -> dict:
         ids = []
         for n in names:
             try:
-                pid = find_or_create_in_db(db_id, n, _map(kind, db_id))
+                pid = find_or_create_in_db(db_id, n, _map(kind, db_id), kind)
             except Exception as e:
                 print(f"   ⚠️  Справочник {kind}: «{n}» не привязан: {e}")
                 pid = None
