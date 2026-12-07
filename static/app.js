@@ -644,6 +644,10 @@ function getAddFormData() {
     year:     parseInt(document.getElementById('add-year').value)  || null,
     pages:    parseInt(document.getElementById('add-pages').value) || null,
     isbn:     document.getElementById('add-isbn').value.trim(),
+    format:   document.getElementById('add-format').value,
+    publisher:  document.getElementById('add-publisher').value.trim(),
+    genres:     document.getElementById('add-genres').value.split(',').map(s => s.trim()).filter(Boolean),
+    annotation: document.getElementById('add-annotation').value.trim(),
     to_buy:   document.getElementById('add-to-buy').checked,
     types,
   };
@@ -767,6 +771,39 @@ function renderExtractedBooks(books) {
               <label class="form-label form-label-sm mb-1">Язык</label>
               <input type="text" class="form-control form-control-sm" value="${esc(b.language || '')}"
                      onchange="updateExtracted(${i}, 'language', this.value)">
+            </div>
+          </div>
+          <div class="row g-2 mb-2">
+            <div class="col-sm-6">
+              <label class="form-label form-label-sm mb-1">Издательство</label>
+              <input type="text" class="form-control form-control-sm" value="${esc(b.publisher || '')}"
+                     onchange="updateExtracted(${i}, 'publisher', this.value)" placeholder="не указано">
+            </div>
+            <div class="col-sm-6">
+              <label class="form-label form-label-sm mb-1">Жанр</label>
+              <input type="text" class="form-control form-control-sm" value="${esc((b.genres || (b.genre ? [b.genre] : [])).join(', '))}"
+                     onchange="updateExtracted(${i}, 'genres', this.value.split(',').map(s => s.trim()).filter(Boolean))"
+                     placeholder="через запятую">
+            </div>
+            <div class="col-sm-3">
+              <label class="form-label form-label-sm mb-1">Страниц</label>
+              <input type="number" class="form-control form-control-sm" value="${b.pages || ''}"
+                     onchange="updateExtracted(${i}, 'pages', this.value ? +this.value : null)" min="1">
+            </div>
+            <div class="col-sm-3">
+              <label class="form-label form-label-sm mb-1">Возраст</label>
+              <input type="text" class="form-control form-control-sm" value="${esc(b.age || '')}"
+                     onchange="updateExtracted(${i}, 'age', this.value)" placeholder="12+">
+            </div>
+            <div class="col-sm-6">
+              <label class="form-label form-label-sm mb-1">ISBN</label>
+              <input type="text" class="form-control form-control-sm" value="${esc(b.isbn || '')}"
+                     onchange="updateExtracted(${i}, 'isbn', this.value)">
+            </div>
+            <div class="col-12">
+              <label class="form-label form-label-sm mb-1">Аннотация</label>
+              <textarea class="form-control form-control-sm" rows="2"
+                        onchange="updateExtracted(${i}, 'annotation', this.value)">${esc(b.annotation || '')}</textarea>
             </div>
           </div>
           <div class="d-flex flex-wrap gap-1">
@@ -1451,7 +1488,7 @@ async function api(url) {
 }
 
 function esc(str) {
-  return (str || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+  return String(str || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
 
 function fmtDate(iso) {

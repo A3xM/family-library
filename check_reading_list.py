@@ -61,6 +61,7 @@ NOTION_TOKEN  = os.environ.get("NOTION_TOKEN",  "")
 NOTION_DB_ID  = os.environ.get("NOTION_DB_ID",  "")
 AUTHORS_DB_ID = os.environ.get("AUTHORS_DB_ID", "")
 GENRES_DB_ID  = os.environ.get("GENRES_DB_ID",  "")
+PUBLISHERS_DB_ID = os.environ.get("PUBLISHERS_DB_ID", "46ae4151-06f5-4100-a770-f9d7770136ff")
 NOTION_HEADERS = {
     "Authorization":  f"Bearer {NOTION_TOKEN}",
     "Notion-Version": "2022-06-28",
@@ -408,6 +409,105 @@ def find_or_create_author(name: str, author_map: dict[str, str]) -> str | None:
     return None
 
 
+def _rel_key(name: str) -> str:
+    """Ключ сравнения имён в справочниках: регистр, ё/е, кавычки, пробелы."""
+    s = (name or "").lower().replace("ё", "е")
+    for ch in "«»\"'“”„":
+        s = s.replace(ch, "")
+    return " ".join(s.split())
+
+
+def build_name_map(db_id: str) -> dict[str, str]:
+    """Возвращает {page_id: Name} для справочника (Авторы / Жанры / Издательства)."""
+    result = {}
+    for page in _fetch_all_db_pages(db_id):
+        t = page["properties"].get("Name", {}).get("title", [])
+        name = t[0]["plain_text"].strip() if t else ""
+        if name:
+            result[page["id"]] = name
+    return result
+
+
+def find_or_create_in_db(db_id: str, name: str, name_map: dict[str, str]) -> str | None:
+    """Ищет запись справочника по имени (без учёта регистра), при отсутствии создаёт."""
+    key = _rel_key(name)
+    if not key:
+        return None
+    for page_id, existing in name_map.items():
+        if _rel_key(existing) == key:
+            return page_id
+    r = requests.post(
+        "https://api.notion.com/v1/pages",
+        headers=NOTION_HEADERS,
+        json={
+            "parent": {"database_id": db_id},
+            "properties": {"Name": {"title": [{"text": {"content": name.strip()}}]}},
+        },
+        timeout=15,
+    )
+    if r.status_code in (200, 201):
+        page_id = r.json()["id"]
+        name_map[page_id] = name.strip()
+        return page_id
+    print(f"   ⚠️  Не удалось создать «{name}» в справочнике: {r.status_code}")
+    return None
+
+
+def _as_list(value) -> list[str]:
+    """Строка «a, b» или список → список непустых строк."""
+    if not value:
+        return []
+    if isinstance(value, str):
+        value = value.replace(";", ",").split(",")
+    return [str(v).strip() for v in value if str(v).strip()]
+
+
+def _cap(value: str) -> str:
+    """«русский» → «Русский» (варианты select в базе с заглавной)."""
+    v = str(value).strip()
+    return v[:1].upper() + v[1:] if v else v
+
+
+_select_options_cache: dict[str, list[str]] = {}
+
+
+def get_select_options(prop: str) -> list[str]:
+    """Существующие варианты select / multi_select поля базы книг (с кэшем)."""
+    if prop not in _select_options_cache:
+        r = requests.get(f"https://api.notion.com/v1/databases/{NOTION_DB_ID}",
+                         headers=NOTION_HEADERS, timeout=15)
+        if r.status_code != 200:
+            raise RuntimeError(f"Notion API {r.status_code}: {r.text[:200]}")
+        for name, spec in r.json().get("properties", {}).items():
+            if spec["type"] in ("select", "multi_select"):
+                _select_options_cache[name] = [o["name"] for o in spec[spec["type"]]["options"]]
+        _select_options_cache.setdefault(prop, [])
+    return _select_options_cache[prop]
+
+
+def _match_options(values: list[str], options: list[str]) -> list[str]:
+    """Оставляет только значения, которые уже есть в вариантах поля (без учёта регистра)."""
+    by_key = {_rel_key(o): o for o in options}
+    out = []
+    for v in values:
+        o = by_key.get(_rel_key(v))
+        if o and o not in out:
+            out.append(o)
+    return out
+
+
+def annotation_blocks(text: str) -> list[dict]:
+    """Аннотация → блоки-абзацы для тела страницы (rich_text ≤ 2000 символов, ≤ 100 блоков)."""
+    blocks = []
+    for para in (text or "").replace("\r\n", "\n").split("\n"):
+        para = para.strip()
+        while para:
+            chunk, para = para[:2000], para[2000:]
+            blocks.append({"object": "block", "type": "paragraph",
+                           "paragraph": {"rich_text": [{"type": "text", "text": {"content": chunk}}]}})
+    return blocks[:100]
+
+
 def fetch_from_notion() -> list[dict] | None:
     """Пробует загрузить через Notion API. Возвращает None если нет доступа."""
     books = []
@@ -570,51 +670,96 @@ def set_for_whom(page_id: str, name: str) -> None:
 
 # ── Добавление книг в Notion ─────────────────────────────────────────────────
 
-def create_book_in_notion(book: dict) -> dict:
-    """Создаёт новую страницу в базе Notion. Возвращает ответ API."""
+def create_book_in_notion(book: dict, maps: dict | None = None) -> dict:
+    """
+    Создаёт новую страницу в базе Notion. Возвращает ответ API.
+    maps - кэш справочников {"authors"|"genres"|"publishers": {page_id: name}},
+    чтобы при пачке книг не перечитывать их на каждой книге.
+    """
+    maps = maps if maps is not None else {}
+
+    def _map(kind: str, db_id: str) -> dict[str, str]:
+        if kind not in maps:
+            maps[kind] = build_name_map(db_id)
+        return maps[kind]
+
+    def _relations(kind: str, db_id: str, names: list[str]) -> list[dict]:
+        ids = []
+        for n in names:
+            try:
+                pid = find_or_create_in_db(db_id, n, _map(kind, db_id))
+            except Exception as e:
+                print(f"   ⚠️  Справочник {kind}: «{n}» не привязан: {e}")
+                pid = None
+            if pid and {"id": pid} not in ids:
+                ids.append({"id": pid})
+        return ids
+
     props: dict = {
         "Название": {"title": [{"text": {"content": book["title"].strip()}}]},
     }
     if book.get("format"):
-        props["Формат"] = {"select": {"name": book["format"]}}
+        props["Формат"] = {"select": {"name": _cap(book["format"])}}
     if book.get("section"):
         props["Раздел"] = {"select": {"name": book["section"]}}
     if book.get("age"):
-        props["Возраст"] = {"select": {"name": book["age"]}}
+        props["Возраст"] = {"select": {"name": str(book["age"]).strip()}}
     if book.get("language"):
-        props["Язык книги"] = {"select": {"name": book["language"]}}
+        props["Язык книги"] = {"select": {"name": _cap(book["language"])}}
+    if book.get("original_language"):
+        props["Язык оригинала "] = {"select": {"name": _cap(book["original_language"])}}
     if book.get("pages"):
         props["Кол-во страниц"] = {"number": int(book["pages"])}
     if book.get("year"):
         props["Год издания"] = {"number": int(book["year"])}
+    if book.get("first_published"):
+        props["Год 1й публикации "] = {"rich_text": [{"text": {"content": str(book["first_published"])}}]}
     if book.get("isbn"):
         props["ISBN"] = {"rich_text": [{"text": {"content": str(book["isbn"])}}]}
     if book.get("author"):
-        # Записываем в текстовое поле (всегда) + пробуем relation к базе Авторы
+        # Текстовое поле (всегда) + relation к базе Авторы
         props["Имя автора"] = {"rich_text": [{"text": {"content": str(book["author"])}}]}
-        try:
-            author_map = build_author_map()
-            author_page_id = find_or_create_author(book["author"], author_map)
-            if author_page_id:
-                props["Автор"] = {"relation": [{"id": author_page_id}]}
-        except Exception as e:
-            # Relation не создан, но книга всё равно будет сохранена с текстовым полем автора
-            print(f"   ⚠️  Не удалось привязать автора к базе Авторы: {e}")
+        rel = _relations("authors", AUTHORS_DB_ID, [str(book["author"])])
+        if rel:
+            props["Автор"] = {"relation": rel}
+    genres = _as_list(book.get("genres")) or _as_list(book.get("genre"))
+    if genres and GENRES_DB_ID:
+        rel = _relations("genres", GENRES_DB_ID, genres)
+        if rel:
+            props["Жанр"] = {"relation": rel}
+    if book.get("publisher") and PUBLISHERS_DB_ID:
+        rel = _relations("publishers", PUBLISHERS_DB_ID, _as_list([book["publisher"]]))
+        if rel:
+            props["Издательство"] = {"relation": rel}
     if book.get("to_buy"):
         props["Купить"] = {"checkbox": True}
     if book.get("for_whom"):
         props["Для кого"] = {"select": {"name": book["for_whom"]}}
     if book.get("types"):
-        props["Тип"] = {"multi_select": [{"name": t} for t in book["types"]]}
+        props["Тип"] = {"multi_select": [{"name": t} for t in _as_list(book["types"])]}
+    tags = _as_list(book.get("tags"))
+    if tags:
+        try:
+            tags = _match_options(tags, get_select_options("Теги"))
+        except Exception as e:
+            print(f"   ⚠️  Теги не проверены: {e}")
+            tags = []
+        if tags:
+            props["Теги"] = {"multi_select": [{"name": t} for t in tags]}
     if book.get("exl_no") not in (None, ""):
         props["EXL No"] = {"number": int(book["exl_no"])}
     if book.get("date_added"):
         props["Дата внесения в реестр"] = {"date": {"start": str(book["date_added"])}}
 
+    payload: dict = {"parent": {"database_id": NOTION_DB_ID}, "properties": props}
+    children = annotation_blocks(book.get("annotation") or book.get("description") or "")
+    if children:
+        payload["children"] = children
+
     r = requests.post(
         "https://api.notion.com/v1/pages",
         headers=NOTION_HEADERS,
-        json={"parent": {"database_id": NOTION_DB_ID}, "properties": props},
+        json=payload,
         timeout=15,
     )
     if r.status_code not in (200, 201):
@@ -662,6 +807,7 @@ def add_books_with_exl(books: list[dict]) -> list[dict]:
     results: list[dict] = []
     with _add_book_lock:
         next_exl: int | None = None
+        maps: dict = {}   # справочники авторов / жанров / издательств на всю пачку
         for src in books:
             book = dict(src)
             title = (book.get("title") or "").strip()
@@ -676,7 +822,7 @@ def add_books_with_exl(books: list[dict]) -> list[dict]:
                     book["exl_no"] = next_exl
                 if on_shelf and not book.get("date_added"):
                     book["date_added"] = today_moscow()
-                page = create_book_in_notion(book)
+                page = create_book_in_notion(book, maps)
             except (RuntimeError, ValueError, requests.RequestException) as e:
                 results.append({"ok": False, "title": title, "error": str(e)})
                 continue
@@ -941,26 +1087,41 @@ def delete_sprint_item(item_id: str) -> None:
 
 # ── Распознавание обложки книги ───────────────────────────────────────────────
 
-BOOK_COVER_PROMPT = """На этом фото — обложка книги или несколько книг.
+BOOK_COVER_PROMPT = """На этом фото - книга или несколько книг: обложка, корешок, оборот обложки, титульный лист или выходные данные.
 
-Для каждой видимой книги извлеки данные. Верни ТОЛЬКО валидный JSON-массив без пояснений:
+Для каждой книги извлеки данные. Верни ТОЛЬКО валидный JSON-массив без пояснений:
 [
   {
-    "title": "Точное название с обложки",
+    "title": "Точное название",
     "author": "Имя Фамилия автора или null",
+    "publisher": "Издательство или null",
     "year": 2024,
-    "language": "русский",
+    "pages": 320,
+    "isbn": "978-5-... или null",
+    "age": "12+",
+    "format": "Твердая обложка",
+    "language": "Русский",
+    "genres": ["роман"],
+    "annotation": "Аннотация с обложки или null",
     "types": []
   }
 ]
 
 Правила:
-- Один объект на каждую отдельную книгу видимую на фото
-- year: число (год издания) если виден, иначе null
-- language: "русский", "английский" или другой язык если понятен из текста на обложке
-- types: выбирай из этого списка только то, что точно можно определить по обложке:
-  детская, мировая классика, публицистика, русская классика, русская проза, советская, современная проза
-- Не придумывай книги, которых нет на фото"""
+- Один объект на каждую отдельную книгу на фото; книги, которых нет на фото, не придумывай
+- Любое поле, которого не видно на фото, - null (или [] для списков); не угадывай
+- publisher: как напечатано, без слова «издательство» и без кавычек
+- year: год издания из выходных данных (число); pages: число страниц, если напечатано
+- isbn: как напечатан, с дефисами
+- age: возрастная маркировка, только из: 0+, 6+, 10+, 12+, 14+, 16+, 18+ (12+ на книге → "12+")
+- format: "Твердая обложка" или "Мягкая обложка", если видно по фото, иначе null
+- language: язык текста книги с заглавной буквы: "Русский", "Английский" и т.д.
+- genres: литературный жанр с маленькой буквы, по возможности из списка:
+  роман, повесть, рассказы, сказки, стихотворения, пьеса, детектив, антиутопия, биография, басни,
+  энциклопедия, научно-популярная, познавательная литература, учебная литература, эссе, дневник, фотоальбом
+- annotation: текст аннотации дословно, если он есть на фото (обычно на обороте обложки), иначе null
+- types: выбирай только то, что точно можно определить:
+  детская, мировая классика, публицистика, русская классика, русская проза, советская, современная проза"""
 
 
 def extract_book_info_from_photo(image_path: str) -> list[dict]:
@@ -977,7 +1138,7 @@ def extract_book_info_from_photo(image_path: str) -> list[dict]:
 
     resp = client.messages.create(
         model=VISION_MODEL,
-        max_tokens=2048,
+        max_tokens=8000,
         messages=[{"role": "user", "content": [
             {"type": "image",
              "source": {"type": "base64", "media_type": media_type, "data": data}},
